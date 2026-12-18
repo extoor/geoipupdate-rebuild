@@ -1,0 +1,80 @@
+# Reusable test of the image (called by image.yml): fetch the upstream release of upstream.env, build for linux/amd64
+# into the runner's Docker, scan it with trivy (any HIGH or CRITICAL finding fails), check it has no shell and does not
+# run as root, then run it the way it is deployed (read-only, 65532, no capabilities, the database directory in memory)
+# with throw-away credentials and no config file: it must get as far as MaxMind and be refused there (not stop at its
+# own configuration, the trap of the packages' /etc/GeoIP.conf with placeholders), and the license key must not show in
+# the process's command line or in the log. Nothing is pushed here.
+name: test
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Upstream sources (upstream.env)
+        id: up
+        run: |
+          ./fetch-upstream.sh
+          . ./upstream.env
+          echo "version=$GEOIPUPDATE_VERSION" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Test build (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          pull: true
+          load: true
+          build-args: GEOIPUPDATE_VERSION=${{ steps.up.outputs.version }}
+          tags: geoipupdate:scan
+      - name: trivy (HIGH, CRITICAL, fixed or not)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
+            image --exit-code 1 --severity HIGH,CRITICAL --scanners vuln,secret --no-progress geoipupdate:scan
+      - name: Not root, no shell, version
+        env:
+          VERSION: ${{ steps.up.outputs.version }}
+        run: |
+          test "$(docker image inspect -f '{{.Config.User}}' geoipupdate:scan)" = 65532:65532
+          if docker run --rm --entrypoint sh geoipupdate:scan -c true 2>/dev/null; then
+            echo "the image has a shell"; exit 1
+          fi
+          docker run --rm geoipupdate:scan --version 2>&1 | tee version.txt
+          grep -qF "$VERSION" version.txt
+      - name: Read-only run with env only reaches MaxMind, no key in argv or log
+        run: |
+          # throw-away values: MaxMind refuses them; what matters is how far the run gets
+          GEOIPUPDATE_LICENSE_KEY="$(openssl rand -hex 20)"
+          export GEOIPUPDATE_LICENSE_KEY
+          set +e
+          docker run --name gu-test --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --memory 64m --pids-limit 64 --tmpfs /usr/share/GeoIP:size=8m,uid=65532,gid=65532,mode=0755 \
+            -e GEOIPUPDATE_ACCOUNT_ID=1 -e GEOIPUPDATE_LICENSE_KEY -e GEOIPUPDATE_EDITION_IDS=GeoLite2-Country \
+            -e GEOIPUPDATE_RETRY_FOR=10s geoipupdate:scan > run.log 2>&1
+          rc=$?
+          set -e
+          grep -vF "$GEOIPUPDATE_LICENSE_KEY" run.log | tail -n 20
+          echo "exit code: $rc"
+          test "$rc" != 0
+          # refused by MaxMind (401 / invalid account), not a configuration error of its own
+          grep -qiE '401|unauthorized|invalid account id|invalid license key|authentication' run.log
+          if grep -qiE 'error loading configuration|invalid account ID format|option is required' run.log; then
+            echo "configuration error: the variables were not taken"; exit 1
+          fi
+          if grep -qF "$GEOIPUPDATE_LICENSE_KEY" run.log; then
+            echo "the license key is in the log"; exit 1
+          fi
+          if docker inspect -f '{{json .Args}}' gu-test | grep -qF "$GEOIPUPDATE_LICENSE_KEY"; then
+            echo "the license key is in the command line"; exit 1
+          fi
+          docker rm gu-test
